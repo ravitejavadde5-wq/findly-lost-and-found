@@ -22,6 +22,8 @@ Copy `.env.example` to `.env` and set `GEMINI_API_KEY` to a key from Google AI S
 Copy-Item .env.example .env
 ```
 
+`MODERATOR_API_KEY` is a server-side shared secret required to open the moderator console and perform moderation actions. `CORS_ORIGINS` is a comma-separated allowlist for cross-origin API clients; same-origin requests are allowed, and the Vite development origins are allowed in development. Set the production origins explicitly when the API is hosted separately. Never prefix server secrets with `VITE_`.
+
 Keep `.env` private and restart the API after changing it. The key is read only by the backend and is never exposed to Vite or returned by an endpoint. With a key configured, the backend uses the official `@google/genai` SDK for image/description attribute extraction, candidate comparison, verification-question generation, and semantic answer grading. Report descriptions, uploaded report images, and private item-ownership attributes/claim answers needed for those operations are sent to the Gemini API. Contact details and custody locations are excluded from model prompts.
 
 Without a key, or if a Gemini response is unavailable or invalid, Findly logs the provider failure server-side and falls back to its deterministic attribute, matching, and verification logic.
@@ -46,7 +48,10 @@ npm.cmd test
 - Lost reports can select in-app, phone-after-verification, or email-after-verification follow-up. Contact preference and contact values are stored privately and omitted or masked in public API responses.
 - Verification and handover are separate: `POST /api/matches/:id/recover` only succeeds after passed verification, then marks both linked reports recovered and records one audit event and notification. Repeated recovery requests are rejected without duplicate events.
 - Optional photo upload accepts one local JPEG, PNG, or WebP up to 2 MB; image data is stored in the JSON file. Found-side photos remain masked until verification.
-- The member/moderator switch is a UI demo only. This build has no authentication or real role-based access control; do not deploy it with real personal data without adding authentication and authorization.
+- API report and answer payloads are type-checked, length-limited, and normalized to plain text. Image bytes are checked against their declared JPEG, PNG, or WebP signature and size before model use. JSON requests are capped at 10 MB.
+- API responses include security headers; Vercel static responses use the matching rules in `vercel.json`. Production CORS rejects unlisted origins. API rate limits are in-memory per process, so multi-instance production deployments should use a shared rate-limit store.
+- Moderator actions require `MODERATOR_API_KEY` and use constant-time key comparison. This shared-secret guard is a demo/deployment safeguard, not per-user identity or a replacement for a production authentication provider. Use HTTPS and a real identity/authorization system before handling real personal data.
+- Local reports persist in `data/findly.json`; this runtime store is ignored by Git because it can contain contact and private ownership details. Seed data lives in `server/seed.ts`.
 - Copy `.env.example` to `.env` for optional API configuration. No real AI keys are required.
 
 ## Product paths

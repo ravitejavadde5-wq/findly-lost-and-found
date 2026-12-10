@@ -9,10 +9,37 @@ import type { Report, Store, MatchStatus } from './types'
 import { canTransitionMatch, getVerificationFacts, toPublicMatch, toPublicStore } from './verification'
 import { markMatchRecovered } from './recovery'
 import { findlyAi } from './aiPipeline'
+import { allowedOrigins, createRateLimiter, isModeratorAuthorized, isOriginAllowed, requireModerator, securityHeaders } from './security'
+import { validateAnswersPayload, validateReportPayload } from './validation'
+
+const isModerationStatus = (value: unknown): value is Exclude<MatchStatus, 'verified'> =>
+  value === 'pending' || value === 'verification' || value === 'needs_review' || value === 'rejected'
 
 const app = express()
-app.use(cors())
-app.use(express.json({ limit: '4mb' }))
+app.set('trust proxy', process.env.VERCEL === '1' ? 1 : false)
+app.use(securityHeaders)
+const origins = allowedOrigins()
+app.use((req, res, next) => {
+  const origin = req.get('origin')
+  const requestOrigin = `${req.protocol}://${req.get('host')}`
+  if (!isOriginAllowed(origin, requestOrigin, origins)) {
+    res.status(403).json({ error: 'Origin is not allowed.' })
+    return
+  }
+  next()
+})
+app.use(cors({
+  origin: (origin, callback) => callback(null, Boolean(origin && origins.has(origin))),
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  maxAge: 600
+}))
+app.use('/api', createRateLimiter({ windowMs: 60_000, maxRequests: 120 }))
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store')
+  next()
+})
+app.use(express.json({ limit: '10mb', strict: true }))
 
 const dataDir = path.resolve(process.cwd(), 'data')
 const dataFile = path.join(dataDir, 'findly.json')
@@ -58,7 +85,11 @@ const readStore = (): Store => {
 }
 const writeStore = (store: Store) => fs.writeFileSync(dataFile, JSON.stringify(store, null, 2))
 
-app.get('/api/state', (_req, res) => res.json(toPublicStore(readStore())))
+app.get('/api/state', (req, res) => {
+  const publicStore = toPublicStore(readStore())
+  if (!isModeratorAuthorized(req)) publicStore.audit = []
+  res.json(publicStore)
+})
 
 app.get('/api/reports', (req, res) => {
   const store = readStore()
@@ -68,63 +99,30 @@ app.get('/api/reports', (req, res) => {
   res.json(publicKindReports)
 })
 
-app.post('/api/reports', async (req, res) => {
+app.post('/api/reports', createRateLimiter({ windowMs: 60_000, maxRequests: 10 }), async (req, res) => {
   const store = readStore()
-  const body = req.body as Partial<Report>
-  if ([body.title, body.category, body.description, body.zone].some((value) => typeof value !== 'string' || !value.trim())) {
-    res.status(400).json({ error: 'Title, category, description, and zone are required.' })
+  const validation = validateReportPayload(req.body)
+  if (!validation.ok) {
+    res.status(400).json({ error: validation.error })
     return
   }
-  if (body.title!.length > 160 || body.category!.length > 80 || body.description!.length > 1200 || body.zone!.length > 120) {
-    res.status(400).json({ error:'Keep title under 160 characters, category and zone under 120 characters, and description under 1,200 characters.' })
-    return
-  }
-  const kind = body.kind === 'found' ? 'found' : 'lost'
-  const privateInput = body.privateDetails
-  const privateText = (value: unknown) => typeof value === 'string' ? value.trim().slice(0, 300) || undefined : undefined
-  const privateDetails = {
-    serial: privateText(privateInput?.serial),
-    hiddenMark: privateText(privateInput?.hiddenMark),
-    chargingPortSide: privateText(privateInput?.chargingPortSide),
-    phone: privateText(privateInput?.phone),
-    email: privateText(privateInput?.email),
-    contactPreference: ['in_app','phone_after_verification','email_after_verification'].includes(privateInput?.contactPreference || '')
-      ? privateInput?.contactPreference
-      : 'in_app',
-    custodyLocation: privateText(privateInput?.custodyLocation)
-  }
-  if (kind === 'lost' && privateDetails.contactPreference === 'phone_after_verification' && !privateDetails.phone) {
-    res.status(400).json({ error:'Provide a phone number for the selected contact preference.' })
-    return
-  }
-  if (kind === 'lost' && privateDetails.contactPreference === 'email_after_verification' && !privateDetails.email) {
-    res.status(400).json({ error:'Provide an email address for the selected contact preference.' })
-    return
-  }
-  const imageUrls = Array.isArray(body.imageUrls) ? body.imageUrls : []
-  const validImages = imageUrls.length <= 1 && imageUrls.every((image) => {
-    if (typeof image !== 'string') return false
-    const match = image.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/)
-    if (!match) return false
-    return Buffer.from(match[2], 'base64').byteLength <= 2 * 1024 * 1024
-  })
-  if (!validImages) {
-    res.status(400).json({ error:'Upload one JPEG, PNG, or WebP image up to 2 MB.' })
-    return
-  }
+  const payload = validation.value
+  const kind = payload.kind
+  const privateDetails = payload.privateDetails
+  const imageUrls = payload.imageUrls
   const idNumber = 1049 + store.reports.length
   const report: Report = {
     id: `LF-${idNumber}`,
     kind,
-    title: body.title!.trim(),
-    category: body.category!.trim(),
-    description: body.description!.trim(),
-    zone: body.zone!.trim(),
-    date: body.date || new Date().toISOString().slice(0, 10),
-    time: body.time || '12:00',
+    title: payload.title,
+    category: payload.category,
+    description: payload.description,
+    zone: payload.zone,
+    date: payload.date || new Date().toISOString().slice(0, 10),
+    time: payload.time || '12:00',
     status: 'open',
-    ownerName: body.ownerName || 'You',
-    ownerInitials: body.ownerName ? body.ownerName.split(' ').map((n) => n[0]).join('').slice(0, 2).toUpperCase() : 'YO',
+    ownerName: payload.ownerName || 'You',
+    ownerInitials: payload.ownerName ? payload.ownerName.split(' ').map((name) => name[0]).join('').slice(0, 2).toUpperCase() : 'YO',
     photoTone: kind === 'lost' ? '#dce7df' : '#d9e4ec',
     imageUrls,
     privateDetails,
@@ -148,23 +146,36 @@ app.post('/api/reports', async (req, res) => {
   res.status(201).json(toPublicStore(store).reports.find((item) => item.id === report.id))
 })
 
-app.post('/api/matches/:id/status', (req, res) => {
+app.post('/api/matches/:id/status', requireModerator, (req, res) => {
   const store = readStore()
   const match = store.matches.find((item) => item.id === req.params.id)
   if (!match) { res.status(404).json({ error:'Match not found' }); return }
-  const status = req.body?.status as MatchStatus
-  if (!['pending','verification','needs_review','verified','rejected'].includes(status)) { res.status(400).json({ error:'Invalid status' }); return }
+  const body: unknown = req.body
+  if (typeof body !== 'object' || body === null || Array.isArray(body) || Object.keys(body).length !== 1 || !Object.hasOwn(body, 'status')) {
+    res.status(400).json({ error:'Submit only a match status.' })
+    return
+  }
+  const status = (body as { status?: unknown }).status
+  if (!isModerationStatus(status)) { res.status(400).json({ error:'Invalid status' }); return }
   if (!canTransitionMatch(match.status, status)) {
     res.status(409).json({ error:'Ownership can only be verified by passing the private answer check.' })
     return
   }
   match.status = status
-  store.audit.unshift({ id:`AU-${Date.now()}`, entityId:match.id, action:`Match ${status}`, actor:'Workspace user', detail:`Review state changed to ${status}; this does not verify ownership.`, at:new Date().toISOString() })
+  store.audit.unshift({ id:`AU-${Date.now()}`, entityId:match.id, action:`Match ${status}`, actor:'Moderator', detail:`Review state changed to ${status}; this does not verify ownership.`, at:new Date().toISOString() })
   writeStore(store)
   res.json(toPublicMatch(match, store.reports.find((report) => report.id === match.foundId)))
 })
 
-app.post('/api/matches/:id/answer', async (req, res) => {
+app.post('/api/moderator/session', createRateLimiter({ windowMs: 60_000, maxRequests: 5 }), requireModerator, (req, res) => {
+  if (req.body !== undefined) {
+    res.status(400).json({ error:'This endpoint does not accept a request body.' })
+    return
+  }
+  res.status(204).end()
+})
+
+app.post('/api/matches/:id/answer', createRateLimiter({ windowMs: 15 * 60_000, maxRequests: 8 }), async (req, res) => {
   const store = readStore()
   const match = store.matches.find((item) => item.id === req.params.id)
   if (!match) { res.status(404).json({ error:'Match not found' }); return }
@@ -172,9 +183,9 @@ app.post('/api/matches/:id/answer', async (req, res) => {
   if ((match.verificationAttempts || 0) >= 3) { res.status(429).json({ error:'Verification attempt limit reached; moderator review is required.' }); return }
   const foundReport = store.reports.find((report) => report.id === match.foundId)
   if (!foundReport) { res.status(404).json({ error:'Found report not found' }); return }
-  const answers = req.body?.answers
-  if (!answers || typeof answers !== 'object' || Array.isArray(answers)) { res.status(400).json({ error:'Submit answers keyed by question ID.' }); return }
-  const evaluation = await findlyAi.gradeAnswers(match, foundReport, answers as Record<string, unknown>)
+  const validation = validateAnswersPayload(req.body, match.questions.map((question) => question.id))
+  if (!validation.ok) { res.status(400).json({ error:validation.error }); return }
+  const evaluation = await findlyAi.gradeAnswers(match, foundReport, validation.value)
   Object.assign(match, evaluation)
   store.audit.unshift({
     id:`AU-${Date.now()}`, entityId:match.id, action:'Ownership answers evaluated', actor:'Claimant',
@@ -190,9 +201,13 @@ app.post('/api/matches/:id/answer', async (req, res) => {
   res.json(toPublicMatch(match, foundReport))
 })
 
-app.post('/api/matches/:id/recover', (req, res) => {
+app.post('/api/matches/:id/recover', requireModerator, (req, res) => {
+  if (req.body !== undefined) {
+    res.status(400).json({ error:'This endpoint does not accept a request body.' })
+    return
+  }
   const store = readStore()
-  const result = markMatchRecovered(store, req.params.id, new Date().toISOString())
+  const result = markMatchRecovered(store, String(req.params.id), new Date().toISOString())
   if (!result.ok) {
     res.status(result.status).json({ error:result.error })
     return
@@ -201,7 +216,11 @@ app.post('/api/matches/:id/recover', (req, res) => {
   res.json(toPublicMatch(result.match, store.reports.find((report) => report.id === result.match.foundId)))
 })
 
-app.post('/api/notifications/read', (_req, res) => {
+app.post('/api/notifications/read', requireModerator, (_req, res) => {
+  if (_req.body !== undefined) {
+    res.status(400).json({ error:'This endpoint does not accept a request body.' })
+    return
+  }
   const store = readStore()
   store.notifications.forEach((item) => { item.unread = false })
   writeStore(store)
@@ -209,4 +228,21 @@ app.post('/api/notifications/read', (_req, res) => {
 })
 
 const port = Number(process.env.PORT || 5174)
+app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) return next(error)
+  const status = typeof error === 'object' && error !== null && 'status' in error
+    ? Number((error as { status?: unknown }).status)
+    : undefined
+  const errorName = error instanceof Error ? error.name : 'UnknownError'
+  if (status === 413) {
+    res.status(413).json({ error: 'Request body is too large.' })
+    return
+  }
+  if (error instanceof SyntaxError) {
+    res.status(400).json({ error: 'Request body must be valid JSON.' })
+    return
+  }
+  console.error(`API request failed for ${req.method} ${req.path} (${errorName}).`)
+  res.status(500).json({ error: 'The request could not be completed.' })
+})
 app.listen(port, () => console.log(`Findly API listening on http://localhost:${port}`))
