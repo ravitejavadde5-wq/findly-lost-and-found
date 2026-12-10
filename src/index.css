@@ -1,0 +1,14 @@
+:root {
+  font-family: "Segoe UI", Helvetica, Arial, sans-serif;
+  color: #16342f;
+  background: #f4f1e8;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  --ink:#16342f; --muted:#69766f; --canvas:#f4f1e8; --paper:#fffdf7;
+  --line:#dddccf; --sage:#dfe8dc; --blue:#2e6c78; --amber:#b77922;
+}
+*{box-sizing:border-box}
+body{margin:0;min-width:320px;min-height:100vh}
+button,input,select,textarea{font:inherit}
+button{cursor:pointer}
